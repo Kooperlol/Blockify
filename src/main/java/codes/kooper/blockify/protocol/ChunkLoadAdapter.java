@@ -2,50 +2,73 @@ package codes.kooper.blockify.protocol;
 
 import codes.kooper.blockify.Blockify;
 import codes.kooper.blockify.models.Stage;
+import codes.kooper.blockify.models.View;
 import codes.kooper.blockify.types.BlockifyChunk;
 import com.github.retrooper.packetevents.event.SimplePacketListenerAbstract;
 import com.github.retrooper.packetevents.event.simple.PacketPlaySendEvent;
 import com.github.retrooper.packetevents.protocol.packettype.PacketType;
+import com.github.retrooper.packetevents.protocol.world.chunk.Column;
 import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData;
 import org.bukkit.entity.Player;
 
 import java.util.List;
 
+/**
+ * Paints subscribed virtual blocks into Paper's vanilla {@code CHUNK_DATA}.
+ * Never cancels, drops, or unloads the chunk.
+ */
 public class ChunkLoadAdapter extends SimplePacketListenerAbstract {
+    private final Blockify blockify;
+
+    public ChunkLoadAdapter(Blockify blockify) {
+        this.blockify = blockify;
+    }
 
     @Override
     public void onPacketPlaySend(PacketPlaySendEvent event) {
-        if (event.getPacketType() == PacketType.Play.Server.CHUNK_DATA) {
-            Player player = event.getPlayer();
+        if (event.getPacketType() != PacketType.Play.Server.CHUNK_DATA) {
+            return;
+        }
 
-            // Wrapper for the chunk data packet
-            WrapperPlayServerChunkData chunkData = new WrapperPlayServerChunkData(event);
-            int chunkX = chunkData.getColumn().getX();
-            int chunkZ = chunkData.getColumn().getZ();
+        Player player = event.getPlayer();
+        if (player == null) {
+            return;
+        }
 
-            // Get the stages the player is in. If the player is not in any stages, return.
-            List<Stage> stages = Blockify.getInstance().getStageManager().getStages(player);
-            if (stages == null || stages.isEmpty()) {
-                return;
+        WrapperPlayServerChunkData chunkData = new WrapperPlayServerChunkData(event);
+        Column column = chunkData.getColumn();
+        BlockifyChunk blockifyChunk = new BlockifyChunk(column.getX(), column.getZ());
+
+        List<Stage> stages = blockify.getStageManager().getStages(player);
+        if (stages.isEmpty()) {
+            return;
+        }
+
+        for (Stage stage : stages) {
+            if (!stage.getWorld().equals(player.getWorld())) {
+                continue;
+            }
+            if (!stage.getChunks().contains(blockifyChunk)) {
+                continue;
+            }
+            if (!hasSubscribedViewsInStage(player, stage)) {
+                continue;
             }
 
-            // Loop through the stages and views to check if the chunk is in the view.
-            for (Stage stage : stages) {
-
-                // If the chunk is not in the world, return.
-                if (!stage.getWorld().equals(player.getWorld())) return;
-
-                if (stage.getChunks().contains(new BlockifyChunk(chunkX, chunkZ))) {
-                    BlockifyChunk blockifyChunk = new BlockifyChunk(chunkX, chunkZ);
-
-                    // Cancel the packet to prevent the player from seeing the chunk
-                    event.setCancelled(true);
-
-                    // Send the chunk packet to the player
-                    Blockify.getInstance().getBlockChangeManager().getExecutorService().submit(() -> Blockify.getInstance().getBlockChangeManager().sendChunkPacket(player, blockifyChunk, false));
-                }
+            int minSectionY = stage.getWorld().getMinHeight() >> 4;
+            if (blockify.getBlockChangeManager().applyOverlay(player, column, blockifyChunk, minSectionY)) {
+                event.markForReEncode(true);
             }
+            return;
         }
     }
 
+    private boolean hasSubscribedViewsInStage(Player player, Stage stage) {
+        for (View view : blockify.getBlockChangeManager().getSubscribedViews(player)) {
+            if (view.getStage() == stage) {
+                return true;
+            }
+        }
+        return false;
+    }
 }

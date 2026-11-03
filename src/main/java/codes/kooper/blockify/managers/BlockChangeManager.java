@@ -1,181 +1,276 @@
 package codes.kooper.blockify.managers;
 
+import codes.kooper.blockify.BatchScheduler;
 import codes.kooper.blockify.Blockify;
-import codes.kooper.blockify.events.OnBlockChangeSendEvent;
 import codes.kooper.blockify.models.Audience;
 import codes.kooper.blockify.models.Stage;
 import codes.kooper.blockify.models.View;
+import codes.kooper.blockify.storage.BlockSection;
+import codes.kooper.blockify.storage.BlockStateRegistry;
+import codes.kooper.blockify.storage.SectionKey;
 import codes.kooper.blockify.types.BlockifyChunk;
 import codes.kooper.blockify.types.BlockifyPosition;
-import com.github.retrooper.packetevents.PacketEvents;
-import com.github.retrooper.packetevents.protocol.player.User;
 import com.github.retrooper.packetevents.protocol.world.chunk.BaseChunk;
 import com.github.retrooper.packetevents.protocol.world.chunk.Column;
-import com.github.retrooper.packetevents.protocol.world.chunk.LightData;
 import com.github.retrooper.packetevents.protocol.world.chunk.impl.v_1_18.Chunk_v1_18;
 import com.github.retrooper.packetevents.protocol.world.states.WrappedBlockState;
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerChunkData;
-import com.github.retrooper.packetevents.wrapper.play.server.WrapperPlayServerUnloadChunk;
 import io.github.retrooper.packetevents.util.SpigotConversionUtil;
 import io.papermc.paper.math.Position;
 import lombok.Getter;
-import org.bukkit.Bukkit;
-import org.bukkit.Chunk;
-import org.bukkit.ChunkSnapshot;
+import org.bukkit.Material;
+import org.bukkit.World;
 import org.bukkit.block.data.BlockData;
 import org.bukkit.entity.Player;
 import org.bukkit.scheduler.BukkitTask;
 
-import java.util.*;
-import java.util.concurrent.*;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Getter
 public class BlockChangeManager {
-    private final ConcurrentHashMap<UUID, BukkitTask> blockChangeTasks = new ConcurrentHashMap<>();
-    private final ConcurrentHashMap<BlockData, Integer> blockDataToId = new ConcurrentHashMap<>();
-    private final ExecutorService executorService = Executors.newCachedThreadPool();
+    private static final BlockData AIR = Material.AIR.createBlockData();
+    private static final int MBC_BATCH = 4096;
 
-    // Per-player block changes: PlayerUUID -> (BlockifyChunk -> (BlockifyPosition -> BlockData))
-    // This is updated incrementally as views are added/removed or blocks change.
-    private final Map<UUID, Map<BlockifyChunk, Map<BlockifyPosition, BlockData>>> playerBlockChanges = new ConcurrentHashMap<>();
+    private final Blockify blockify;
+    private final ConcurrentHashMap<UUID, BukkitTask> flushTasks = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<View>> playerViews = new ConcurrentHashMap<>();
+    private final Map<UUID, Set<BlockifyPosition>> dirtyPositions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<BlockData, WrappedBlockState> wrappedStateCache = new ConcurrentHashMap<>();
 
-    // Track which blocks came from which view for each player:
-    // PlayerUUID -> (ViewName -> (Chunk -> Positions))
-    private final Map<UUID, Map<String, Map<BlockifyChunk, Set<BlockifyPosition>>>> playerViewBlocks = new ConcurrentHashMap<>();
+    public BlockChangeManager(Blockify blockify) {
+        this.blockify = blockify;
+    }
 
     public void initializePlayer(Player player) {
-        playerBlockChanges.computeIfAbsent(player.getUniqueId(), k -> new ConcurrentHashMap<>());
-        playerViewBlocks.computeIfAbsent(player.getUniqueId(), k -> new ConcurrentHashMap<>());
+        playerViews.computeIfAbsent(player.getUniqueId(), k -> ConcurrentHashMap.newKeySet());
+        dirtyPositions.computeIfAbsent(player.getUniqueId(), k -> ConcurrentHashMap.newKeySet());
     }
 
     public void removePlayer(Player player) {
-        playerBlockChanges.remove(player.getUniqueId());
-        playerViewBlocks.remove(player.getUniqueId());
+        UUID id = player.getUniqueId();
+        cancelFlush(id);
+        playerViews.remove(id);
+        dirtyPositions.remove(id);
+    }
+
+    public Set<View> getSubscribedViews(Player player) {
+        Set<View> views = playerViews.get(player.getUniqueId());
+        if (views == null || views.isEmpty()) {
+            return Collections.emptySet();
+        }
+        return Collections.unmodifiableSet(views);
+    }
+
+    public List<View> getSubscribedViewsSorted(Player player) {
+        Set<View> views = playerViews.get(player.getUniqueId());
+        if (views == null || views.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<View> sorted = new ArrayList<>(views);
+        sorted.sort(Comparator.comparingInt(View::getZIndex));
+        return sorted;
+    }
+
+    public void onViewSubscribed(Player player, View view) {
+        onViewSubscribedSilent(player, view);
+        Set<BlockifyChunk> chunks = view.getOccupiedChunks();
+        if (chunks.isEmpty()) {
+            chunks = view.getStage().getChunks();
+        }
+        sendOverlayChunks(player, chunks);
     }
 
     /**
-     * Hide a view from a player.
-     * This removes the view's blocks from the player's cache and then sends updated blocks so the player no longer sees them.
+     * Register the viewer without sending visuals (caller sends them).
      */
+    public void onViewSubscribedSilent(Player player, View view) {
+        initializePlayer(player);
+        playerViews.get(player.getUniqueId()).add(view);
+    }
+
+    public void onViewUnsubscribed(Player player, View view) {
+        Set<BlockifyPosition> positions = collectViewPositions(view);
+        removeViewSubscription(player.getUniqueId(), view);
+        World stageWorld = view.getStage().getWorld();
+        if (!player.isOnline() || stageWorld == null || !stageWorld.equals(player.getWorld())) {
+            return;
+        }
+        sendMultiBlockChange(player, positions);
+    }
+
+    public void removeViewSubscription(UUID playerId, View view) {
+        Set<View> views = playerViews.get(playerId);
+        if (views != null) {
+            views.remove(view);
+        }
+    }
+
     public void hideView(Player player, View view) {
-        removeViewFromPlayer(player, view);
-        view.getStage().sendBlocksToAudience();
+        view.unsubscribe(player);
+    }
+
+    public void markPositionDirty(Player player, BlockifyPosition position, boolean removed) {
+        initializePlayer(player);
+        dirtyPositions.get(player.getUniqueId()).add(position);
+        scheduleFlush(player);
+    }
+
+    public void markPositionsDirty(Player player, Collection<BlockifyPosition> positions) {
+        initializePlayer(player);
+        dirtyPositions.get(player.getUniqueId()).addAll(positions);
+        scheduleFlush(player);
     }
 
     /**
-     * Add a view's blocks to a player's cache in place.
+     * Send the current overlay for these chunks via multi-block change.
      */
-    public void addViewToPlayer(Player player, View view) {
-        Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> playerCache = playerBlockChanges.get(player.getUniqueId());
-        Map<String, Map<BlockifyChunk, Set<BlockifyPosition>>> viewMap = playerViewBlocks.get(player.getUniqueId());
-
-        if (playerCache == null || viewMap == null) return;
-
-        Map<BlockifyChunk, Set<BlockifyPosition>> viewBlockPositions = new HashMap<>();
-
-        // Merge view blocks into player cache
-        for (Map.Entry<BlockifyChunk, ConcurrentHashMap<BlockifyPosition, BlockData>> chunkEntry : view.getBlocks().entrySet()) {
-            BlockifyChunk chunk = chunkEntry.getKey();
-            Map<BlockifyPosition, BlockData> chunkMap = playerCache.computeIfAbsent(chunk, c -> new ConcurrentHashMap<>());
-
-            for (Map.Entry<BlockifyPosition, BlockData> posEntry : chunkEntry.getValue().entrySet()) {
-                chunkMap.put(posEntry.getKey(), posEntry.getValue());
-                viewBlockPositions.computeIfAbsent(chunk, c -> new HashSet<>()).add(posEntry.getKey());
-            }
-        }
-
-        viewMap.put(view.getName(), viewBlockPositions);
+    public void markChunksDirty(Player player, Collection<BlockifyChunk> chunks, boolean rewrite) {
+        sendOverlayChunks(player, chunks);
     }
 
-    /**
-     * Remove a view's blocks from a player's cache in place.
-     */
-    public void removeViewFromPlayer(Player player, View view) {
-        Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> playerCache = playerBlockChanges.get(player.getUniqueId());
-        Map<String, Map<BlockifyChunk, Set<BlockifyPosition>>> viewMap = playerViewBlocks.get(player.getUniqueId());
+    private void scheduleFlush(Player player) {
+        if (!canSchedule()) {
+            return;
+        }
+        UUID id = player.getUniqueId();
+        if (flushTasks.containsKey(id)) {
+            return;
+        }
+        BukkitTask task = blockify.getHost().getServer().getScheduler().runTask(blockify.getHost(), () -> {
+            flushTasks.remove(id);
+            flushPlayer(player);
+        });
+        flushTasks.put(id, task);
+    }
 
-        if (playerCache == null || viewMap == null) return;
+    private boolean canSchedule() {
+        return blockify.isEnabled() && blockify.getHost().isEnabled();
+    }
 
-        Map<BlockifyChunk, Set<BlockifyPosition>> viewBlocks = viewMap.remove(view.getName());
-        if (viewBlocks == null) return;
-
-        // Remove only the blocks associated with this view
-        for (Map.Entry<BlockifyChunk, Set<BlockifyPosition>> chunkEntry : viewBlocks.entrySet()) {
-            Map<BlockifyPosition, BlockData> chunkMap = playerCache.get(chunkEntry.getKey());
-            if (chunkMap != null) {
-                for (BlockifyPosition pos : chunkEntry.getValue()) {
-                    chunkMap.remove(pos);
-                }
-                if (chunkMap.isEmpty()) {
-                    playerCache.remove(chunkEntry.getKey());
-                }
-            }
+    private void cancelFlush(UUID playerId) {
+        BukkitTask task = flushTasks.remove(playerId);
+        if (task != null) {
+            task.cancel();
         }
     }
 
-    /**
-     * Apply a single block change for a player. If data is null, remove block.
-     */
-    public void applyBlockChange(Player player, BlockifyChunk chunk, BlockifyPosition pos, BlockData data, String viewName) {
-        Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> playerCache = playerBlockChanges.computeIfAbsent(player.getUniqueId(), k -> new ConcurrentHashMap<>());
-        Map<BlockifyPosition, BlockData> chunkMap = playerCache.computeIfAbsent(chunk, c -> new ConcurrentHashMap<>());
-        Map<String, Map<BlockifyChunk, Set<BlockifyPosition>>> viewMap = playerViewBlocks.computeIfAbsent(player.getUniqueId(), k -> new HashMap<>());
-
-        if (data == null) {
-            // Remove block
-            chunkMap.remove(pos);
-            if (chunkMap.isEmpty()) {
-                playerCache.remove(chunk);
-            }
-
-            // Also remove from the associated view if known
-            if (viewName != null) {
-                Map<BlockifyChunk, Set<BlockifyPosition>> viewChunks = viewMap.get(viewName);
-                if (viewChunks != null) {
-                    Set<BlockifyPosition> positions = viewChunks.get(chunk);
-                    if (positions != null) {
-                        positions.remove(pos);
-                        if (positions.isEmpty()) {
-                            viewChunks.remove(chunk);
-                            if (viewChunks.isEmpty()) {
-                                viewMap.remove(viewName);
-                            }
-                        }
-                    }
-                }
-            }
-        } else {
-            // Add or update block
-            chunkMap.put(pos, data);
-
-            if (viewName != null) {
-                viewMap.computeIfAbsent(viewName, k -> new HashMap<>())
-                        .computeIfAbsent(chunk, c -> new HashSet<>())
-                        .add(pos);
-            }
+    private void flushPlayer(Player player) {
+        if (!player.isOnline()) {
+            return;
         }
+        Set<BlockifyPosition> positions = dirtyPositions.getOrDefault(player.getUniqueId(), Collections.emptySet());
+        if (positions.isEmpty()) {
+            return;
+        }
+        Set<BlockifyPosition> pending = new HashSet<>(positions);
+        positions.clear();
+        sendMultiBlockChange(player, pending);
     }
 
     /**
-     * Retrieve block changes for a player filtered by requested chunks.
+     * Resolve the highest-zIndex virtual block a player should see at a position.
      */
-    private Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> getBlockChangesForPlayer(Player player, Collection<BlockifyChunk> chunks) {
-        Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> changes = playerBlockChanges.get(player.getUniqueId());
-        if (changes == null || changes.isEmpty()) {
-            return Collections.emptyMap();
-        }
-
-        if (chunks.isEmpty()) return Collections.emptyMap();
-
-        Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> result = new HashMap<>();
-        for (BlockifyChunk chunk : chunks) {
-            Map<BlockifyPosition, BlockData> data = changes.get(chunk);
-            if (data != null && !data.isEmpty()) {
-                result.put(chunk, data);
+    public BlockData resolveBlock(Player player, BlockifyPosition position) {
+        BlockData result = null;
+        int bestZ = Integer.MIN_VALUE;
+        for (View view : getSubscribedViews(player)) {
+            if (!view.hasBlock(position)) {
+                continue;
+            }
+            if (view.getZIndex() >= bestZ) {
+                bestZ = view.getZIndex();
+                result = view.getBlock(position);
             }
         }
         return result;
+    }
+
+    public View resolveView(Player player, BlockifyPosition position) {
+        View best = null;
+        for (View view : getSubscribedViews(player)) {
+            if (!view.hasBlock(position)) {
+                continue;
+            }
+            if (best == null || view.getZIndex() > best.getZIndex()) {
+                best = view;
+            }
+        }
+        return best;
+    }
+
+    public boolean hasVirtualBlocksInChunk(Player player, BlockifyChunk chunk) {
+        for (View view : getSubscribedViews(player)) {
+            if (view.intersectsChunk(chunk)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Paint subscribed overlay blocks into an existing vanilla column. Higher z-index wins.
+     *
+     * @return true if any block was written
+     */
+    public boolean applyOverlay(Player player, Column column, BlockifyChunk chunk, int minSectionY) {
+        List<View> views = getSubscribedViewsSorted(player);
+        if (views.isEmpty()) {
+            return false;
+        }
+        BaseChunk[] sections = column.getChunks();
+        if (sections == null || sections.length == 0) {
+            return false;
+        }
+
+        BlockStateRegistry registry = blockify.getBlockStateRegistry();
+        boolean changed = false;
+        for (View view : views) {
+            for (Map.Entry<Long, BlockSection> entry : view.getSections().entrySet()) {
+                long key = entry.getKey();
+                if (SectionKey.chunkX(key) != chunk.x() || SectionKey.chunkZ(key) != chunk.z()) {
+                    continue;
+                }
+                BlockSection section = entry.getValue();
+                short[] data = section.copyData();
+                if (data == null || section.isEmpty()) {
+                    continue;
+                }
+                int index = SectionKey.sectionY(key) - minSectionY;
+                if (index < 0 || index >= sections.length) {
+                    continue;
+                }
+                BaseChunk base = sections[index];
+                if (base == null) {
+                    base = new Chunk_v1_18();
+                    sections[index] = base;
+                }
+                for (int i = 0; i < data.length; i++) {
+                    short id = data[i];
+                    if (id == 0) {
+                        continue;
+                    }
+                    BlockData blockData = registry.getBlockData(id);
+                    if (blockData == null) {
+                        continue;
+                    }
+                    WrappedBlockState state = wrappedStateCache.computeIfAbsent(
+                            blockData, SpigotConversionUtil::fromBukkitBlockData);
+                    base.set(i & 15, (i >> 8) & 15, (i >> 4) & 15, state);
+                    changed = true;
+                }
+            }
+        }
+        return changed;
     }
 
     public void sendBlockChanges(Stage stage, Audience audience, Collection<BlockifyChunk> chunks) {
@@ -184,157 +279,325 @@ public class BlockChangeManager {
 
     public void sendBlockChanges(Stage stage, Audience audience, Collection<BlockifyChunk> chunks, boolean unload) {
         for (Player player : audience.getOnlinePlayers()) {
-            if (!player.isOnline() || player.getWorld() != stage.getWorld()) continue;
-
-            Map<BlockifyChunk, Map<BlockifyPosition, BlockData>> blockChanges = getBlockChangesForPlayer(player, chunks);
-            Bukkit.getScheduler().runTask(Blockify.getInstance(), () -> new OnBlockChangeSendEvent(stage, blockChanges).callEvent());
-
-            AtomicInteger chunkIndex = new AtomicInteger(0);
-            List<BlockifyChunk> chunkList = new ArrayList<>(chunks);
-
-            BukkitTask task = Bukkit.getScheduler().runTaskTimer(Blockify.getInstance(), () -> {
-                if (chunkIndex.get() >= chunkList.size()) {
-                    cancelTask(player.getUniqueId());
-                    return;
-                }
-                for (int i = 0; i < stage.getChunksPerTick() && chunkIndex.get() < chunkList.size(); i++) {
-                    sendChunkPacket(player, chunkList.get(chunkIndex.getAndIncrement()), unload);
-                }
-            }, 0L, 1L);
-
-            blockChangeTasks.put(player.getUniqueId(), task);
+            if (!player.isOnline() || player.getWorld() != stage.getWorld()) {
+                continue;
+            }
+            sendOverlayChunks(player, chunks);
         }
+    }
+
+    public void sendChunksToPlayer(Player player, Collection<BlockifyChunk> chunks, boolean unload) {
+        sendOverlayChunks(player, chunks);
+    }
+
+    /**
+     * Send current overlay blocks in the listed chunks via Paper multi-block change.
+     */
+    public void rewriteChunks(Player player, Collection<BlockifyChunk> chunks) {
+        sendOverlayChunks(player, chunks, null);
+    }
+
+    /**
+     * Send current overlay plus leftover positions (sent as air when no longer in a view).
+     * Used after a mine rebuild/expand so old wall columns that became the air gap are cleared.
+     */
+    public void rewriteChunks(Player player, Collection<BlockifyChunk> chunks, Collection<BlockifyPosition> extraPositions) {
+        sendOverlayChunks(player, chunks, extraPositions);
+    }
+
+    public void sendOverlayChunks(Player player, Collection<BlockifyChunk> chunks) {
+        sendOverlayChunks(player, chunks, null);
+    }
+
+    public void sendOverlayChunks(Player player, Collection<BlockifyChunk> chunks, Collection<BlockifyPosition> extraPositions) {
+        if (chunks == null || chunks.isEmpty() || !player.isOnline() || !isInSubscribedStageWorld(player)) {
+            return;
+        }
+        Set<BlockifyChunk> chunkSet = chunks instanceof Set<BlockifyChunk> set
+                ? set
+                : new HashSet<>(chunks);
+        Set<BlockifyPosition> positions = new HashSet<>();
+        for (View view : getSubscribedViewsSorted(player)) {
+            view.forEachBlock((position, data) -> {
+                if (chunkSet.contains(position.toBlockifyChunk())) {
+                    positions.add(position);
+                }
+            });
+        }
+        if (extraPositions != null) {
+            for (BlockifyPosition position : extraPositions) {
+                if (chunkSet.contains(position.toBlockifyChunk())) {
+                    positions.add(position);
+                }
+            }
+        }
+        sendMultiBlockChange(player, positions);
     }
 
     public void sendMultiBlockChange(Player player, Set<BlockifyPosition> blocks) {
-        final Map<Position, BlockData> blocksToSend = new HashMap<>();
-        for (BlockifyPosition position : blocks) {
-            BlockData blockData = playerBlockChanges.get(player.getUniqueId()).get(position.toBlockifyChunk()).get(position);
-            if (blockData == null) continue;
-            blocksToSend.put(position.toPosition(), blockData);
+        if (blocks == null || blocks.isEmpty() || !player.isOnline() || !isInSubscribedStageWorld(player)) {
+            return;
         }
-        player.sendMultiBlockChange(blocksToSend);
+        Map<Position, BlockData> batch = new HashMap<>(Math.min(blocks.size(), MBC_BATCH));
+        for (BlockifyPosition position : blocks) {
+            BlockData virtual = resolveBlock(player, position);
+            batch.put(position.toPosition(), virtual != null ? virtual : AIR);
+            if (batch.size() >= MBC_BATCH) {
+                player.sendMultiBlockChange(batch);
+                batch.clear();
+            }
+        }
+        if (!batch.isEmpty()) {
+            player.sendMultiBlockChange(batch);
+        }
     }
 
-    private void cancelTask(UUID playerId) {
-        Optional.ofNullable(blockChangeTasks.remove(playerId)).ifPresent(BukkitTask::cancel);
+    /**
+     * Immediate single-player multi-block update (e.g. dig feedback) without waiting for flush.
+     */
+    public void sendImmediateBlockChange(Player player, BlockifyPosition position) {
+        sendImmediateMultiBlockChange(player, Set.of(position));
     }
 
-    public void sendChunkPacket(Player player, BlockifyChunk chunk, boolean unload) {
-        executorService.submit(() -> processAndSendChunk(player, chunk, unload));
+    /**
+     * Immediate Paper {@code sendMultiBlockChange} for many positions (e.g. Jackhammer).
+     */
+    public void sendImmediateMultiBlockChange(Player player, Set<BlockifyPosition> positions) {
+        if (positions == null || positions.isEmpty()) {
+            return;
+        }
+        sendMultiBlockChange(player, positions);
+        Set<BlockifyPosition> dirty = dirtyPositions.get(player.getUniqueId());
+        if (dirty != null) {
+            dirty.removeAll(positions);
+        }
     }
 
-    private void processAndSendChunk(Player player, BlockifyChunk chunk, boolean unload) {
-        try {
-            User packetUser = PacketEvents.getAPI().getPlayerManager().getUser(player);
-            int ySections = packetUser.getTotalWorldHeight() >> 4;
-            Map<BlockifyPosition, BlockData> blockData = null;
-
-            if (!unload) {
-                blockData = getBlockChangesForPlayer(player, Collections.singleton(chunk)).get(chunk);
-            }
-
-            Map<BlockData, WrappedBlockState> blockDataToState = new HashMap<>();
-            List<BaseChunk> chunks = new ArrayList<>(ySections);
-            Chunk bukkitChunk = player.getWorld().getChunkAt(chunk.x(), chunk.z());
-            ChunkSnapshot chunkSnapshot = bukkitChunk.getChunkSnapshot();
-            int maxHeight = player.getWorld().getMaxHeight();
-            int minHeight = player.getWorld().getMinHeight();
-
-            BlockData[][][][] defaultBlockData = new BlockData[ySections][16][16][16];
-            for (int section = 0; section < ySections; section++) {
-                int baseY = (section << 4) + minHeight;
-                for (int x = 0; x < 16; x++) {
-                    for (int y = 0; y < 16; y++) {
-                        int worldY = baseY + y;
-                        if (worldY >= minHeight && worldY < maxHeight) {
-                            for (int z = 0; z < 16; z++) {
-                                defaultBlockData[section][x][y][z] = chunkSnapshot.getBlockData(x, worldY, z);
-                            }
-                        }
-                    }
+    /**
+     * Send overlay sections a few thousand blocks at a time. The first section is sent now;
+     * the rest are handed to {@code scheduler} so a full mine reset does not emit every packet in one turn.
+     */
+    public void sendOverlayStaggered(
+        UUID owner,
+        Player player,
+        Collection<BlockifyChunk> chunks,
+        Collection<BlockifyPosition> extraPositions,
+        BatchScheduler scheduler
+    ) {
+        if (player == null || !player.isOnline() || chunks == null || chunks.isEmpty() || !isInSubscribedStageWorld(player)) {
+            return;
+        }
+        Set<BlockifyChunk> chunkSet = chunks instanceof Set<BlockifyChunk> set ? set : new HashSet<>(chunks);
+        List<View> views = getSubscribedViewsSorted(player);
+        LinkedHashSet<Long> keys = new LinkedHashSet<>();
+        for (View view : views) {
+            for (Long key : view.getSections().keySet()) {
+                if (chunkSet.contains(SectionKey.toChunk(key))) {
+                    keys.add(key);
                 }
             }
+        }
+        List<Long> ordered = new ArrayList<>(keys);
+        if (ordered.isEmpty()) {
+            sendExtra(owner, player, extraPositions, 0, scheduler);
+            return;
+        }
+        deliverSection(owner, player, views, ordered, 0, extraPositions, scheduler);
+    }
 
-            byte[] fullLightSection = new byte[2048];
-            Arrays.fill(fullLightSection, (byte) 0xFF);
-            byte[][] fullLightArray = new byte[ySections][];
-            BitSet fullBitSet = new BitSet(ySections);
-            for (int i = 0; i < ySections; i++) {
-                fullLightArray[i] = fullLightSection;
-                fullBitSet.set(i);
+    /**
+     * Paint one horizontal rectangle, resolved per viewer, in batches of {@link #MBC_BATCH}.
+     */
+    public void sendResolvedLayer(
+        UUID owner,
+        Player player,
+        int y,
+        int minX,
+        int maxX,
+        int minZ,
+        int maxZ,
+        BatchScheduler scheduler
+    ) {
+        if (player == null || !player.isOnline() || minX > maxX || minZ > maxZ) {
+            return;
+        }
+        sendLayerFrom(owner, player, y, minX, maxX, minZ, maxZ, minX, minZ, scheduler);
+    }
+
+    private void deliverSection(
+        UUID owner,
+        Player player,
+        List<View> views,
+        List<Long> keys,
+        int index,
+        Collection<BlockifyPosition> extraPositions,
+        BatchScheduler scheduler
+    ) {
+        if (!player.isOnline()) {
+            return;
+        }
+        Map<Position, BlockData> batch = renderSection(player, views, keys.get(index));
+        if (!batch.isEmpty()) {
+            player.sendMultiBlockChange(batch);
+        }
+        int next = index + 1;
+        if (next < keys.size()) {
+            Runnable rest = () -> deliverSection(owner, player, views, keys, next, extraPositions, scheduler);
+            if (scheduler != null && owner != null) {
+                scheduler.schedule(owner, rest);
+            } else {
+                rest.run();
             }
-            BitSet emptyBitSet = new BitSet(ySections);
+            return;
+        }
+        sendExtra(owner, player, extraPositions, 0, scheduler);
+    }
 
-            for (int section = 0; section < ySections; section++) {
-                Chunk_v1_18 baseChunk = new Chunk_v1_18();
-
-                long baseY = (section << 4) + minHeight;
-                for (int x = 0; x < 16; x++) {
-                    for (int y = 0; y < 16; y++) {
-                        long worldY = baseY + y;
-                        if (worldY >= minHeight && worldY < maxHeight) {
-                            for (int z = 0; z < 16; z++) {
-                                BlockData data = null;
-                                BlockifyPosition position = new BlockifyPosition(x + (chunk.x() << 4),
-                                        (section << 4) + y + minHeight, z + (chunk.z() << 4));
-
-                                if (!unload && blockData != null) {
-                                    data = blockData.get(position);
-                                }
-
-                                if (data == null) {
-                                    data = defaultBlockData[section][x][y][z];
-                                }
-
-                                WrappedBlockState state = blockDataToState.computeIfAbsent(data, SpigotConversionUtil::fromBukkitBlockData);
-                                baseChunk.set(x, y, z, state);
-                            }
-                        }
-                    }
-                }
-
-                int biomeId = baseChunk.getBiomeData().palette.stateToId(1);
-                int storageSize = baseChunk.getBiomeData().storage.getData().length;
-                for (int index = 0; index < storageSize; index++) {
-                    baseChunk.getBiomeData().storage.set(index, biomeId);
-                }
-
-                chunks.add(baseChunk);
+    private Map<Position, BlockData> renderSection(Player player, List<View> views, long key) {
+        int chunkX = SectionKey.chunkX(key);
+        int chunkZ = SectionKey.chunkZ(key);
+        int baseY = SectionKey.sectionY(key) << 4;
+        Map<Position, BlockData> batch = new HashMap<>();
+        BlockStateRegistry registry = blockify.getBlockStateRegistry();
+        for (View view : views) {
+            BlockSection section = view.getSections().get(key);
+            if (section == null) {
+                continue;
             }
+            short[] data = section.copyData();
+            if (data == null) {
+                continue;
+            }
+            for (int i = 0; i < data.length; i++) {
+                short id = data[i];
+                if (id == 0) {
+                    continue;
+                }
+                BlockData blockData = registry.getBlockData(id);
+                if (blockData == null) {
+                    continue;
+                }
+                BlockifyPosition position = new BlockifyPosition(
+                    (chunkX << 4) + (i & 15),
+                    baseY + ((i >> 8) & 15),
+                    (chunkZ << 4) + ((i >> 4) & 15)
+                );
+                batch.put(position.toPosition(), blockData);
+            }
+        }
+        return batch;
+    }
 
-            LightData lightData = new LightData();
-            lightData.setBlockLightArray(fullLightArray);
-            lightData.setSkyLightArray(fullLightArray);
-            lightData.setBlockLightCount(ySections);
-            lightData.setSkyLightCount(ySections);
-            lightData.setBlockLightMask(fullBitSet);
-            lightData.setSkyLightMask(fullBitSet);
-            lightData.setEmptyBlockLightMask(emptyBitSet);
-            lightData.setEmptySkyLightMask(emptyBitSet);
+    private void sendExtra(
+        UUID owner,
+        Player player,
+        Collection<BlockifyPosition> extraPositions,
+        int from,
+        BatchScheduler scheduler
+    ) {
+        if (extraPositions == null || extraPositions.isEmpty() || !player.isOnline()) {
+            return;
+        }
+        List<BlockifyPosition> list = extraPositions instanceof List<BlockifyPosition> existing
+            ? existing
+            : new ArrayList<>(extraPositions);
+        if (from >= list.size()) {
+            return;
+        }
+        Map<Position, BlockData> batch = new HashMap<>(Math.min(MBC_BATCH, list.size() - from));
+        int index = from;
+        for (; index < list.size() && batch.size() < MBC_BATCH; index++) {
+            BlockifyPosition position = list.get(index);
+            BlockData data = resolveBlock(player, position);
+            batch.put(position.toPosition(), data != null ? data : AIR);
+        }
+        if (!batch.isEmpty()) {
+            player.sendMultiBlockChange(batch);
+        }
+        if (index < list.size()) {
+            int next = index;
+            Runnable rest = () -> sendExtra(owner, player, list, next, scheduler);
+            if (scheduler != null && owner != null) {
+                scheduler.schedule(owner, rest);
+            } else {
+                rest.run();
+            }
+        }
+    }
 
-            Column column = new Column(chunk.x(), chunk.z(), true, chunks.toArray(BaseChunk[]::new), null);
-            WrapperPlayServerUnloadChunk wrapperPlayServerUnloadChunk = new WrapperPlayServerUnloadChunk(chunk.x(), chunk.z());
-            packetUser.sendPacketSilently(wrapperPlayServerUnloadChunk);
-            WrapperPlayServerChunkData chunkData = new WrapperPlayServerChunkData(column, lightData);
-            packetUser.sendPacketSilently(chunkData);
-        } catch (Exception e) {
-            e.printStackTrace();
+    private void sendLayerFrom(
+        UUID owner,
+        Player player,
+        int y,
+        int minX,
+        int maxX,
+        int minZ,
+        int maxZ,
+        int cursorX,
+        int cursorZ,
+        BatchScheduler scheduler
+    ) {
+        if (!player.isOnline() || cursorZ > maxZ) {
+            return;
+        }
+        Map<Position, BlockData> batch = new HashMap<>(Math.min(MBC_BATCH, 64));
+        int x = cursorX;
+        int z = cursorZ;
+        while (z <= maxZ && batch.size() < MBC_BATCH) {
+            while (x <= maxX && batch.size() < MBC_BATCH) {
+                BlockifyPosition position = new BlockifyPosition(x, y, z);
+                BlockData data = resolveBlock(player, position);
+                batch.put(position.toPosition(), data != null ? data : AIR);
+                x++;
+            }
+            if (x > maxX) {
+                x = minX;
+                z++;
+            }
+        }
+        if (!batch.isEmpty()) {
+            player.sendMultiBlockChange(batch);
+        }
+        if (z <= maxZ) {
+            int nextX = x;
+            int nextZ = z;
+            Runnable rest = () -> sendLayerFrom(owner, player, y, minX, maxX, minZ, maxZ, nextX, nextZ, scheduler);
+            if (scheduler != null && owner != null) {
+                scheduler.schedule(owner, rest);
+            } else {
+                rest.run();
+            }
         }
     }
 
     public void shutdown() {
-        executorService.shutdown();
-        try {
-            if (!executorService.awaitTermination(60, TimeUnit.SECONDS)) {
-                executorService.shutdownNow();
-                if (!executorService.awaitTermination(60, TimeUnit.SECONDS)) {
-                    System.err.println("Executor service did not terminate");
-                }
-            }
-        } catch (InterruptedException e) {
-            executorService.shutdownNow();
-            Thread.currentThread().interrupt();
+        for (UUID id : new ArrayList<>(flushTasks.keySet())) {
+            cancelFlush(id);
         }
+        playerViews.clear();
+        dirtyPositions.clear();
+        wrappedStateCache.clear();
+    }
+
+    /**
+     * Multi-block change packets apply to the player's current world. Skip if any
+     * subscribed view belongs to a different stage world. Empty subscriptions are
+     * allowed so unsubscribe restore can still run after {@link #onViewUnsubscribed}
+     * has already checked the leaving view's world.
+     */
+    private boolean isInSubscribedStageWorld(Player player) {
+        for (View view : getSubscribedViews(player)) {
+            World stageWorld = view.getStage().getWorld();
+            if (stageWorld != null && !stageWorld.equals(player.getWorld())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static Set<BlockifyPosition> collectViewPositions(View view) {
+        Set<BlockifyPosition> positions = new HashSet<>();
+        view.forEachBlock((position, data) -> positions.add(position));
+        return positions;
     }
 }

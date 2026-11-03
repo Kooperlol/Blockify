@@ -1,11 +1,15 @@
 package codes.kooper.blockify.models;
 
-import codes.kooper.blockify.Blockify;
 import lombok.Getter;
 import lombok.Setter;
+import org.bukkit.Bukkit;
 import org.bukkit.entity.Player;
 
-import java.util.*;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 @Setter
@@ -15,149 +19,92 @@ public class Audience {
     private final Set<UUID> players;
     private final Map<UUID, Float> miningSpeeds;
 
-    /**
-     * @param players The set of players
-     */
+    public static Audience empty() {
+        return new Audience(ConcurrentHashMap.newKeySet(), false);
+    }
+
     public static Audience fromPlayers(Set<Player> players) {
-        return new Audience(players.stream().map(Player::getUniqueId).collect(Collectors.toSet()), false);
+        return new Audience(toConcurrent(players.stream().map(Player::getUniqueId).collect(Collectors.toSet())), false);
     }
 
-    /**
-     * @param players The set of players
-     */
     public static Audience fromUUIDs(Set<UUID> players) {
-        return new Audience(players, false);
+        return new Audience(toConcurrent(players), false);
     }
 
-    /**
-     * @param players The set of players
-     * @param arePlayersHidden Whether the players are hidden
-     */
     public static Audience fromPlayers(Set<Player> players, boolean arePlayersHidden) {
-        return new Audience(players.stream().map(Player::getUniqueId).collect(Collectors.toSet()), arePlayersHidden);
+        return new Audience(toConcurrent(players.stream().map(Player::getUniqueId).collect(Collectors.toSet())), arePlayersHidden);
     }
 
-    /**
-     * @param players The set of players
-     * @param arePlayersHidden Whether the players are hidden
-     */
     public static Audience fromUUIDs(Set<UUID> players, boolean arePlayersHidden) {
-        return new Audience(players, arePlayersHidden);
+        return new Audience(toConcurrent(players), arePlayersHidden);
     }
 
-    /**
-     * @param players The set of players
-     * @param arePlayersHidden Whether the players are hidden
-     */
+    private static Set<UUID> toConcurrent(Set<UUID> players) {
+        Set<UUID> set = ConcurrentHashMap.newKeySet();
+        set.addAll(players);
+        return set;
+    }
+
     private Audience(Set<UUID> players, boolean arePlayersHidden) {
         this.players = players;
         this.arePlayersHidden = arePlayersHidden;
-        this.miningSpeeds = new HashMap<>();
+        this.miningSpeeds = new ConcurrentHashMap<>();
     }
 
-    /**
-     * @param player The player to add
-     * @return The set of uuids of players
-     */
     public Set<UUID> addPlayer(Player player) {
         return addPlayer(player.getUniqueId());
     }
 
-    /**
-     * @param player The uuid of a player to add
-     * @return The set of uuids of players
-     */
     public Set<UUID> addPlayer(UUID player) {
         players.add(player);
         return players;
     }
 
-    /**
-     * @param player The player to remove
-     * @return The set of uuids of players
-     */
     public Set<UUID> removePlayer(Player player) {
         return removePlayer(player.getUniqueId());
     }
 
-    /**
-     * @param player The uuid of a player to remove
-     * @return The set of uuids of players
-     */
     public Set<UUID> removePlayer(UUID player) {
         players.remove(player);
         return players;
     }
 
-    /**
-     * @return A set of online players in the audience
-     */
     public Set<Player> getOnlinePlayers() {
-        List<Player> onlinePlayers = new ArrayList<>();
+        Set<Player> onlinePlayers = new HashSet<>();
         for (UUID player : players) {
-            Player p = Blockify.getInstance().getServer().getPlayer(player);
-            if (p != null) {
+            Player p = Bukkit.getPlayer(player);
+            if (p != null && p.isOnline()) {
                 onlinePlayers.add(p);
             }
         }
-        return new HashSet<>(onlinePlayers);
+        return onlinePlayers;
     }
 
-
-    /**
-     * Sets the mining speed for a player
-     * @param player The player
-     * @param speed The speed
-     */
     public void setMiningSpeed(Player player, float speed) {
         setMiningSpeed(player.getUniqueId(), speed);
     }
 
-    /**
-     * Sets the mining speed for a player
-     * @param player The player's UUID
-     * @param speed The speed
-     */
     public void setMiningSpeed(UUID player, float speed) {
         if (speed < 0 || speed == 1) {
-            Blockify.getInstance().getLogger().warning("Invalid mining speed for player " + player + ": " + speed);
+            Bukkit.getLogger().warning("Invalid mining speed for player " + player + ": " + speed);
             return;
         }
         miningSpeeds.put(player, speed);
     }
 
-    /**
-     * Resets the mining speed for a player
-     * @param player The player
-     */
     public void resetMiningSpeed(Player player) {
         resetMiningSpeed(player.getUniqueId());
     }
 
-    /**
-     * Resets the mining speed for a player
-     * @param player The player's UUID
-     */
     public void resetMiningSpeed(UUID player) {
         miningSpeeds.remove(player);
     }
 
-    /**
-     * Gets the mining speed of a player
-     * @param player The player
-     * @return The mining speed
-     */
     public float getMiningSpeed(Player player) {
         return getMiningSpeed(player.getUniqueId());
     }
 
-    /**
-     * Gets the mining speed of a player
-     * @param player The player's UUID
-     * @return The mining speed
-     */
     public float getMiningSpeed(UUID player) {
         return miningSpeeds.getOrDefault(player, 1f);
     }
-
 }
